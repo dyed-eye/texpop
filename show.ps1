@@ -757,39 +757,15 @@ function Find-FocusedSession {
 
     if ($candidates.Count -eq 0) {
         Log "No descendant processes of foreground"
-        # Recovery for the empty-tree case. The descendant walk comes up empty
-        # when the focused chat's claude.exe is an orphan (its parent chain does
-        # not reach the foreground WindowsTerminal.exe -- e.g. a tab adopted from
-        # a prior WT instance), and in focus mode UIA also yields no tab names.
-        # Both per-tab signals are then gone, so without this the run falls
-        # through to global-newest and picks an unrelated chat. The foreground
-        # window title still equals the focused chat's aiTitle, so hand the title
-        # to the claude adapter and let its global claude.exe enumeration +
-        # title match resolve it. Gated on WindowsTerminal foreground + a
-        # non-empty title so we never do a global title sweep for an unrelated
-        # foreground app.
-        if (($fgName -ieq 'WindowsTerminal') -and $fgTitle) {
-            $claudeAdapter = $script:Adapters |
-                Where-Object { $_.Name -eq 'claude-code' } | Select-Object -First 1
-            if ($claudeAdapter) {
-                Log "Empty-tree recovery: claude global title match for '$fgTitle'"
-                $recovered = $null
-                try {
-                    $recovered = & $claudeAdapter.FindFocusedSession `
-                        $candidates $fgTitle $wtTabName $wtOtherTabs
-                } catch {
-                    Log "Empty-tree recovery threw: $_"
-                }
-                if ($recovered) {
-                    return @{ File = $recovered; Adapter = $claudeAdapter }
-                }
-                Log "Empty-tree recovery: no title match"
-            }
-        }
-        return $null
+        # Don't return here. An empty tree still flows into the dispatch loop
+        # (every adapter no-matches an empty candidate list) and then into the
+        # shared title-recovery below. That recovery also covers the harder
+        # case this early-return used to miss: a NON-empty tree that holds only
+        # OTHER tabs' processes while the focused claude.exe is an orphan.
     }
 
     # ---------- Dispatch to adapters; first match wins ----------
+    $claudeDispatched = $false
     foreach ($adapter in $script:Adapters) {
         $matched = $false
         try {
@@ -803,6 +779,7 @@ function Find-FocusedSession {
             continue
         }
         Log "Adapter matched: $($adapter.Name)"
+        if ($adapter.Name -eq 'claude-code') { $claudeDispatched = $true }
         $file = $null
         try {
             $file = & $adapter.FindFocusedSession $candidates $fgTitle $wtTabName $wtOtherTabs
@@ -817,6 +794,47 @@ function Find-FocusedSession {
     }
 
     Log "No adapter produced a session file"
+
+    # Title recovery: Windows Terminal is foreground with a title, but the claude
+    # adapter was never dispatched -- no claude.exe appeared among the
+    # descendants. Two ways this happens, both leaving the focused chat
+    # undetectable from the process tree alone:
+    #   (a) the tree is empty (orphan claude AND focus mode hides the UIA tab
+    #       strip), or
+    #   (b) the tree is non-empty but holds only OTHER tabs' processes (e.g.
+    #       nano/cmd) while the focused tab's claude.exe is an orphan whose
+    #       parent chain never reaches the foreground WindowsTerminal.exe.
+    # In both, the foreground window title still equals the focused chat's
+    # aiTitle, so hand it to the claude adapter: it treats an empty
+    # claude-candidate set as the recovery signal and resolves via global
+    # claude.exe enumeration + title match (with its own ambiguity abort gate).
+    # Skipped when claude WAS dispatched (its Match fired) -- whether its
+    # FindFocusedSession returned null or threw. The recovery call would be
+    # identical to the one the loop already made, and the claude adapter runs
+    # this same global claude.exe enumeration + title match internally, so a
+    # re-run adds nothing: a null is its considered decision, and a throw would
+    # just recur and be swallowed here. Also skipped when an adapter has already
+    # aborted. Gated on WindowsTerminal foreground + a non-empty title so we
+    # never do a global title sweep for an unrelated foreground app.
+    if ((-not $claudeDispatched) -and ($fgName -ieq 'WindowsTerminal') -and $fgTitle -and (-not $script:adapterAborted)) {
+        $claudeAdapter = $script:Adapters |
+            Where-Object { $_.Name -eq 'claude-code' } | Select-Object -First 1
+        if ($claudeAdapter) {
+            Log "Title recovery: claude global title match for '$fgTitle'"
+            $recovered = $null
+            try {
+                $recovered = & $claudeAdapter.FindFocusedSession `
+                    $candidates $fgTitle $wtTabName $wtOtherTabs
+            } catch {
+                Log "Title recovery threw: $_"
+            }
+            if ($recovered) {
+                return @{ File = $recovered; Adapter = $claudeAdapter }
+            }
+            Log "Title recovery: no title match"
+        }
+    }
+
     return $null
 }
 
