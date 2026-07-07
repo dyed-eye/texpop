@@ -62,6 +62,49 @@
   }
   .prompt-frame > :first-child { margin-top: 0; }
   .prompt-frame > :last-child  { margin-bottom: 0; }
+  /* A clarification typed mid-answer (queued and steered into the running turn):
+     rendered inline where it was typed, framed distinctly from both the dimmed
+     "You asked" box and the answer body -- an amber inset aside. */
+  .interject-frame {
+    border-left: 3px solid var(--callout-warn);
+    border-radius: 5px;
+    background: color-mix(in srgb, var(--callout-warn) 11%, var(--bg));
+    padding: 8px 14px 9px;
+    margin: 16px 0;
+    font-size: 0.95em;
+  }
+  .interject-label {
+    font-size: 0.68em;
+    font-weight: 700;
+    letter-spacing: 0.13em;
+    text-transform: uppercase;
+    color: var(--callout-warn);
+    opacity: 0.9;
+    margin-bottom: 5px;
+  }
+  .interject-body > :first-child { margin-top: 0; }
+  .interject-body > :last-child  { margin-bottom: 0; }
+  /* A plan proposed via ExitPlanMode, rendered inline in the turn where it was
+     proposed. Blue accent (vs the interjection's amber) so the two asides read
+     as different kinds. Plans can be long, so the tint is kept faint. */
+  .plan-frame {
+    border-left: 3px solid var(--accent);
+    border-radius: 5px;
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+    padding: 9px 15px 11px;
+    margin: 16px 0;
+  }
+  .plan-label {
+    font-size: 0.68em;
+    font-weight: 700;
+    letter-spacing: 0.13em;
+    text-transform: uppercase;
+    color: var(--accent);
+    opacity: 0.9;
+    margin-bottom: 6px;
+  }
+  .plan-body > :first-child { margin-top: 0; }
+  .plan-body > :last-child  { margin-bottom: 0; }
   h1, h2, h3, h4 { color: var(--accent); margin: 1.1em 0 0.4em; line-height: 1.25; }
   h1 { font-size: 1.4em; }
   h2 { font-size: 1.25em; }
@@ -567,12 +610,19 @@
     let following = true;      // tracking the newest exchange (live)
     let viewIndex = -1;        // exchange index currently shown
     let latestPrompt = "";     // newest exchange's question
-    let latestAnswer = "";     // newest exchange's answer
+    let latestSegments = [];   // newest exchange's answer segments
     let shownKey = null;       // dedupe identical re-renders
 
     function setStatus(text, cls) {
       status.textContent = text;
       status.className = cls || "";
+    }
+
+    // Dedup key for a render: prompt plus a signature of the answer segments, so
+    // an interjection appearing (or a segment changing) forces a re-render even
+    // when the plain assistant text is unchanged.
+    function segKey(segs) {
+      try { return JSON.stringify(segs); } catch (e) { return String(segs); }
     }
 
     function fetchJson(path) {
@@ -585,7 +635,7 @@
         .finally(function () { clearTimeout(tid); });
     }
 
-    function renderExchange(promptMd, answerMd) {
+    function renderExchange(promptMd, segments) {
       content.className = "";
       content.innerHTML = "";
       // Question first, in its dimmed frame...
@@ -595,21 +645,59 @@
         content.appendChild(pf);
         renderInto(pf, promptMd);
       }
-      // ...then the answer on the same page.
+      // ...then the answer on the same page. The answer is an ordered list of
+      // segments: contiguous assistant text is coalesced into a single markdown
+      // block (so rendering is identical to the no-interjection case), and each
+      // mid-answer interjection is flushed out as its own framed aside inline.
       const ans = document.createElement("div");
       ans.className = "answer";
       content.appendChild(ans);
-      if (answerMd && answerMd.trim() !== "") {
-        renderInto(ans, answerMd);
-      } else {
+      let segs = segments;
+      if (segs && !Array.isArray(segs)) segs = [segs];  // PS may send a bare obj
+      let buf = [];
+      function flushText() {
+        if (!buf.length) return;
+        const seg = document.createElement("div");
+        seg.className = "answer-seg";
+        ans.appendChild(seg);
+        renderInto(seg, buf.join("\n\n"));
+        buf = [];
+      }
+      // A framed inline aside (interjection or plan): flush pending answer text,
+      // then a labelled box whose body is rendered through the same pipeline.
+      // kind drives the CSS ("interject" / "plan" -> -frame/-label/-body).
+      function framedSegment(kind, label, md) {
+        flushText();
+        const box = document.createElement("div");
+        box.className = kind + "-frame";
+        const lab = document.createElement("div");
+        lab.className = kind + "-label";
+        lab.textContent = label;
+        const body = document.createElement("div");
+        body.className = kind + "-body";
+        box.appendChild(lab);
+        box.appendChild(body);
+        ans.appendChild(box);
+        renderInto(body, md);
+      }
+      if (segs && segs.length) {
+        segs.forEach(function (s) {
+          if (!s) return;
+          if (s.t === "i") framedSegment("interject", "you added", s.md || "");
+          else if (s.t === "p") framedSegment("plan", "plan", s.md || "");
+          else buf.push(s.md || "");
+        });
+        flushText();
+      }
+      if (!ans.hasChildNodes()) {
         ans.textContent = "Waiting for the answer…";
       }
       window.scrollTo(0, 0);
     }
 
     function showLatest() {
-      const key = "L:" + latestPrompt + "" + latestAnswer;
-      if (key !== shownKey) { renderExchange(latestPrompt, latestAnswer); shownKey = key; }
+      const key = "L:" + latestPrompt + " " + segKey(latestSegments);
+      if (key !== shownKey) { renderExchange(latestPrompt, latestSegments); shownKey = key; }
       const pos = count > 0 ? (count + " / " + count + " · ") : "";
       setStatus(pos + "live · ← history", "");
     }
@@ -619,8 +707,8 @@
         if (!data) { setStatus("reconnecting…", "stale"); return; }
         viewIndex = data.index;
         count = data.count;
-        const key = "M:" + data.index + "" + (data.prompt || "") + "" + (data.answer || "");
-        if (key !== shownKey) { renderExchange(data.prompt, data.answer); shownKey = key; }
+        const key = "M:" + data.index + " " + (data.prompt || "") + " " + segKey(data.segments || []);
+        if (key !== shownKey) { renderExchange(data.prompt, data.segments); shownKey = key; }
         setStatus((data.index + 1) + " / " + data.count + " · → newer", "stale");
       }).catch(function () { setStatus("server closed", "down"); });
     }
@@ -663,7 +751,7 @@
         if (!data) { setStatus("reconnecting…", "stale"); return; }
         count = (typeof data.count === "number") ? data.count : count;
         latestPrompt = (typeof data.prompt === "string") ? data.prompt : "";
-        latestAnswer = (typeof data.answer === "string") ? data.answer : "";
+        latestSegments = Array.isArray(data.segments) ? data.segments : (data.segments ? [data.segments] : []);
         if (following) { viewIndex = count - 1; showLatest(); }
         settleFontsOnce();
       }).catch(function () {

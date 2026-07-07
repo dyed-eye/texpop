@@ -401,7 +401,7 @@ $script:pinnedAdapterName = $null
 $script:pinnedTurnBlock   = $null
 $script:cacheLeafPath     = $null
 $script:cacheMtime        = $null
-$script:cacheExchanges    = @()     # [{prompt; answer}] -- one navigable page each
+$script:cacheExchanges    = @()     # [{prompt; answer; segments}] -- one page each
 $script:cacheCount        = 0
 
 function Set-Pin {
@@ -442,6 +442,36 @@ function Get-ClaudeMessages {
     foreach ($line in $lines) {
         if (-not $line) { continue }
         if ($line.Length -lt 40) { continue }
+        # A message typed while Claude is still generating is persisted NOT as a
+        # normal user turn but as a queue-operation/enqueue line carrying the raw
+        # text. When that queued message is "steered" into the running turn
+        # (folded in) rather than submitted as its own next turn, it never becomes
+        # a type:user line -- so it vanishes entirely and the assistant text
+        # before and after it collapses into one exchange with no sign of the
+        # clarification. Surface it as an inline interjection so the reader sees
+        # the mid-answer clarification the later assistant text responds to. The
+        # separate-turn case (also emitted here) is de-duplicated at grouping.
+        if ($line.Contains('"type":"queue-operation"')) {
+            if (-not $line.Contains('"operation":"enqueue"')) { continue }
+            $qobj = $null
+            try { $qobj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            $qtxt = [string]$qobj.content
+            if ($qtxt -and $qtxt.Trim()) {
+                # Skip system-injected queue entries (background-command
+                # task-notifications, agent-message output, scheduled-resume
+                # prompts, slash-command/skill wrappers, shell escapes) -- these
+                # are not the user's own typed clarification. NB: keep this an
+                # explicit allowlist, not a blanket "^<tag>": a real interjection
+                # may legitimately start with '<' (asking about <div>, a keybind).
+                # A pasted-image placeholder ([Image #N] ...) IS a real user
+                # message and is deliberately NOT skipped.
+                $qtrim = $qtxt.TrimStart()
+                if ($qtrim -notmatch '^<(task-notification|agent-message|system-reminder|bash-input|bash-stdout|bash-stderr|local-command-stdout|local-command-stderr|command-message|command-name|command-args)') {
+                    [void]$out.Add(@{ role = 'interject'; markdown = $qtxt })
+                }
+            }
+            continue
+        }
         $isUser = $line.Contains('"type":"user"') -and $line.Contains('"role":"user"')
         $isAsst = $line.Contains('"type":"assistant"') -and $line.Contains('"role":"assistant"')
         if (-not $isUser -and -not $isAsst) { continue }
@@ -506,18 +536,34 @@ function Get-ClaudeMessages {
             $m = [regex]::Match($line, '"requestId":"([^"]+)"')
             if ($m.Success) { $req = $m.Groups[1].Value }
             $sb = [System.Text.StringBuilder]::new()
+            $planMd = $null
             if ($obj.message.content) {
                 foreach ($c in @($obj.message.content)) {
                     if ($c.type -eq 'text' -and $c.text) { [void]$sb.Append($c.text) }
+                    # An ExitPlanMode tool_use carries the proposed plan as
+                    # input.plan. The one-shot popup surfaces this as a modal;
+                    # stream mode shows it inline in the turn where it was
+                    # proposed (a plan turn is often pure tool_use, so it would
+                    # otherwise be dropped by the "no text" guard below).
+                    elseif ($c.type -eq 'tool_use' -and $c.name -eq 'ExitPlanMode' -and $c.input -and $c.input.plan) {
+                        $planMd = [string]$c.input.plan
+                    }
                 }
             }
             $txt = $sb.ToString()
-            if (-not $txt) { continue }  # pure tool_use turn -- nothing to show
-            if ($req -and $req -eq $curReq -and $out.Count -gt 0 -and $out[$out.Count - 1].role -eq 'assistant') {
-                $out[$out.Count - 1].markdown += $txt
-            } else {
+            if (-not $txt -and -not $planMd) { continue }  # pure tool_use turn -- nothing to show
+            if ($txt) {
+                if ($req -and $req -eq $curReq -and $out.Count -gt 0 -and $out[$out.Count - 1].role -eq 'assistant') {
+                    $out[$out.Count - 1].markdown += $txt
+                } else {
+                    $curReq = $req
+                    [void]$out.Add(@{ role = 'assistant'; markdown = $txt })
+                }
+            }
+            # Emit the plan as its own segment, after any text in the same turn.
+            if ($planMd) {
                 $curReq = $req
-                [void]$out.Add(@{ role = 'assistant'; markdown = $txt })
+                [void]$out.Add(@{ role = 'plan'; markdown = $planMd })
             }
         }
     }
@@ -561,24 +607,54 @@ function Get-CurrentState {
 
     # Group messages into exchanges: each user prompt plus the assistant turns
     # that follow it (until the next prompt) is one navigable page, so a question
-    # and its answer render together.
+    # and its answer render together. Each exchange also carries an ordered
+    # `segments` list -- t='a' assistant text, t='i' mid-answer interjection,
+    # t='p' proposed plan (ExitPlanMode) -- so the client can render an
+    # interjection or a plan as a framed box at the point in the answer where it
+    # occurred. `answer` stays the plain text-only concatenation (interjections
+    # and plans excluded) for the /latest field and logging.
     $exs = [System.Collections.Generic.List[object]]::new()
     $cur = $null
     foreach ($m in $msgs) {
         if ($m.role -eq 'user') {
             if ($null -ne $cur) { [void]$exs.Add($cur) }
-            $cur = @{ prompt = [string]$m.markdown; answer = '' }
+            $cur = @{ prompt = [string]$m.markdown; answer = ''; segments = [System.Collections.Generic.List[object]]::new() }
+        } elseif ($m.role -eq 'interject') {
+            if ($null -eq $cur) { $cur = @{ prompt = ''; answer = ''; segments = [System.Collections.Generic.List[object]]::new() } }
+            [void]$cur.segments.Add(@{ t = 'i'; md = [string]$m.markdown })
+        } elseif ($m.role -eq 'plan') {
+            if ($null -eq $cur) { $cur = @{ prompt = ''; answer = ''; segments = [System.Collections.Generic.List[object]]::new() } }
+            [void]$cur.segments.Add(@{ t = 'p'; md = [string]$m.markdown })
         } else {
-            if ($null -eq $cur) { $cur = @{ prompt = ''; answer = '' } }
+            if ($null -eq $cur) { $cur = @{ prompt = ''; answer = ''; segments = [System.Collections.Generic.List[object]]::new() } }
             if ($cur.answer) { $cur.answer = $cur.answer + "`n`n" }
             $cur.answer = $cur.answer + [string]$m.markdown
+            [void]$cur.segments.Add(@{ t = 'a'; md = [string]$m.markdown })
         }
     }
     if ($null -ne $cur) { [void]$exs.Add($cur) }
+    $exArr = $exs.ToArray()
+
+    # De-dup separate-turn queued messages: an enqueue that was later submitted as
+    # its own turn appears BOTH as an interjection here (positioned in the turn
+    # during which it was typed) and as the NEXT exchange's prompt. Drop the
+    # interjection copy so it renders once -- as that next "You asked" page --
+    # leaving only genuine folded (steered) interjections inline.
+    for ($i = 0; $i -lt $exArr.Count - 1; $i++) {
+        $nextPrompt = ([string]$exArr[$i + 1].prompt).Trim()
+        if (-not $nextPrompt) { continue }
+        $segs = $exArr[$i].segments
+        for ($j = $segs.Count - 1; $j -ge 0; $j--) {
+            if ($segs[$j].t -eq 'i' -and ([string]$segs[$j].md).Trim() -eq $nextPrompt) {
+                $segs.RemoveAt($j)
+            }
+        }
+    }
+    foreach ($e in $exArr) { $e.segments = @($e.segments.ToArray()) }
 
     $script:cacheLeafPath  = $leaf.FullName
     $script:cacheMtime     = $mtime
-    $script:cacheExchanges = $exs.ToArray()
+    $script:cacheExchanges = $exArr
     $script:cacheCount     = $script:cacheExchanges.Count
 }
 
@@ -764,12 +840,16 @@ function Handle-Request {
     if ($sub -eq '/latest') {
         Get-CurrentState
         $cnt = $script:cacheCount
-        $p = ''; $a = ''
+        $p = ''; $a = ''; $segs = @()
         if ($cnt -gt 0) {
             $p = [string]$script:cacheExchanges[$cnt - 1].prompt
             $a = [string]$script:cacheExchanges[$cnt - 1].answer
+            $segs = @($script:cacheExchanges[$cnt - 1].segments)
         }
-        $payload = ConvertTo-Json @{ count = $cnt; prompt = $p; answer = $a } -Compress
+        # -Depth: segments is an array of {t;md} hashtables; the default depth of
+        # 2 would stringify them. (A single-element array may serialize as a bare
+        # object rather than []; the client normalizes that back to an array.)
+        $payload = ConvertTo-Json @{ count = $cnt; prompt = $p; answer = $a; segments = $segs } -Compress -Depth 6
         Write-Http $ns 200 'application/json; charset=utf-8' (Bytes $payload); return
     }
     if ($sub -eq '/msg') {
@@ -781,7 +861,7 @@ function Handle-Request {
             Write-Http $ns 404 'text/plain; charset=utf-8' (Bytes 'no such page') 'Not Found'; return
         }
         $ex = $script:cacheExchanges[$idx]
-        $payload = ConvertTo-Json @{ index = $idx; count = $script:cacheCount; prompt = [string]$ex.prompt; answer = [string]$ex.answer } -Compress
+        $payload = ConvertTo-Json @{ index = $idx; count = $script:cacheCount; prompt = [string]$ex.prompt; answer = [string]$ex.answer; segments = @($ex.segments) } -Compress -Depth 6
         Write-Http $ns 200 'application/json; charset=utf-8' (Bytes $payload); return
     }
     if ($sub -eq '/repin') { Handle-Repin $ns $query; return }
