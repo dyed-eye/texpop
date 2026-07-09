@@ -194,6 +194,8 @@
   }
   #status.stale::before { background: var(--callout-warn); box-shadow: none; }
   #status.down::before  { background: var(--callout-danger); box-shadow: none; }
+  /* Owning chat process has exited (chat closed): the "live" dot goes dark. */
+  #status.dead::before  { background: var(--muted); box-shadow: none; }
   ::-webkit-scrollbar { width: 9px; height: 9px; }
   ::-webkit-scrollbar-track { background: var(--bg); }
   ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
@@ -612,6 +614,7 @@
     let latestPrompt = "";     // newest exchange's question
     let latestSegments = [];   // newest exchange's answer segments
     let shownKey = null;       // dedupe identical re-renders
+    let ownerLive = true;      // pinned chat's process still running (green dot) vs closed (gray)
 
     function setStatus(text, cls) {
       status.textContent = text;
@@ -699,7 +702,9 @@
       const key = "L:" + latestPrompt + " " + segKey(latestSegments);
       if (key !== shownKey) { renderExchange(latestPrompt, latestSegments); shownKey = key; }
       const pos = count > 0 ? (count + " / " + count + " · ") : "";
-      setStatus(pos + "live · ← history", "");
+      // Green "live" while the chat's process runs; gray "closed" once it exits.
+      if (ownerLive) { setStatus(pos + "live · ← history", ""); }
+      else { setStatus(pos + "closed · ← history", "dead"); }
     }
 
     function showMessage(i) {
@@ -752,6 +757,8 @@
         count = (typeof data.count === "number") ? data.count : count;
         latestPrompt = (typeof data.prompt === "string") ? data.prompt : "";
         latestSegments = Array.isArray(data.segments) ? data.segments : (data.segments ? [data.segments] : []);
+        // live defaults to true when the field is absent (older server / unknown owner).
+        ownerLive = (data.live !== false);
         if (following) { viewIndex = count - 1; showLatest(); }
         settleFontsOnce();
       }).catch(function () {

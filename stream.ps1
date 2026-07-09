@@ -403,9 +403,14 @@ $script:cacheLeafPath     = $null
 $script:cacheMtime        = $null
 $script:cacheExchanges    = @()     # [{prompt; answer; segments}] -- one page each
 $script:cacheCount        = 0
+# Owning claude.exe pid for the pinned chat (from show.ps1 detection). Drives the
+# "live" indicator: green while this process runs, gray once it exits. 0 = unknown
+# (detection could not attribute a pid) -> treated as alive so we never
+# false-report a running chat as closed.
+$script:pinnedOwnerPid    = 0
 
 function Set-Pin {
-    param([string]$path, [string]$adapterName)
+    param([string]$path, [string]$adapterName, [int]$ownerPid = 0)
     $fi = $null
     try { $fi = Get-Item -LiteralPath $path -ErrorAction Stop } catch { Log "Set-Pin: cannot open $path"; return $false }
     $ad = $script:Adapters | Where-Object { $_.Name -eq $adapterName } | Select-Object -First 1
@@ -423,8 +428,26 @@ function Set-Pin {
     $script:cacheMtime        = $null
     $script:cacheExchanges    = @()
     $script:cacheCount        = 0
-    Log "Pinned: $($fi.FullName) (adapter=$($ad.Name))"
+    $script:pinnedOwnerPid    = $ownerPid
+    Log "Pinned: $($fi.FullName) (adapter=$($ad.Name)) ownerPid=$ownerPid"
     return $true
+}
+
+# Liveness of the pinned chat's owning process, for the "live" indicator. A
+# closed chat's claude.exe exits, so a dead owner pid means the chat is gone.
+# 0 = unknown owner (detection could not attribute one) -> assume alive, so an
+# idle-but-open chat is never falsely reported closed. The ProcessName check
+# guards against PID reuse: the owner is always claude.exe or node.exe, so if the
+# recycled pid now belongs to something else we correctly read it as not-alive.
+function Test-OwnerAlive {
+    param([int]$ownerPid)
+    if ($ownerPid -le 0) { return $true }
+    $p = $null
+    try { $p = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue } catch { $p = $null }
+    if ($null -eq $p) { return $false }
+    $n = ''
+    try { $n = $p.ProcessName.ToLower() } catch { }
+    return ($n -eq 'claude' -or $n -eq 'node')
 }
 
 # Parse the tail of a claude jsonl into an ORDERED list of conversation
@@ -769,6 +792,10 @@ function Handle-Repin {
     $newPath = $q['path']
     $newAdapter = $q['adapter']
     if (-not $newAdapter) { $newAdapter = 'claude-code' }
+    # Owning pid for the live indicator (0 when the re-pinning client couldn't
+    # attribute one). Not security-sensitive: only used for the green/gray dot.
+    $newPid = 0
+    try { if ($q['pid']) { $newPid = [int]$q['pid'] } } catch { $newPid = 0 }
     if ($newPath -and (Test-Path -LiteralPath $newPath -PathType Leaf)) {
         # Constrain the re-pin target to the projects root. Without this, a
         # token-bearing local process could re-point the server at an arbitrary
@@ -784,7 +811,7 @@ function Handle-Repin {
             Write-Http $ns 403 'text/plain; charset=utf-8' (Bytes 'forbidden') 'Forbidden'
             return
         }
-        if (Set-Pin $newPath $newAdapter) {
+        if (Set-Pin $newPath $newAdapter $newPid) {
             Write-Lock $script:port $script:token $newPath
             Write-Http $ns 200 'text/plain; charset=utf-8' (Bytes 'ok')
             return
@@ -849,7 +876,10 @@ function Handle-Request {
         # -Depth: segments is an array of {t;md} hashtables; the default depth of
         # 2 would stringify them. (A single-element array may serialize as a bare
         # object rather than []; the client normalizes that back to an array.)
-        $payload = ConvertTo-Json @{ count = $cnt; prompt = $p; answer = $a; segments = $segs } -Compress -Depth 6
+        # `live` reflects whether the pinned chat's owning process is still running
+        # (green dot) or has exited / the chat was closed (gray dot).
+        $live = Test-OwnerAlive $script:pinnedOwnerPid
+        $payload = ConvertTo-Json @{ count = $cnt; prompt = $p; answer = $a; segments = $segs; live = [bool]$live } -Compress -Depth 6
         Write-Http $ns 200 'application/json; charset=utf-8' (Bytes $payload); return
     }
     if ($sub -eq '/msg') {
@@ -884,9 +914,12 @@ if ((-not $SessionPath) -and (Test-ServerAlive $existing)) {
     Log "Existing live server found (pid $($existing.pid), port $($existing.port)) -- re-pinning"
     $resolved = Resolve-FocusedChat
     if ($resolved -and $resolved.session) {
+        $rpid = 0
+        try { if ($resolved.pid) { $rpid = [int]$resolved.pid } } catch { $rpid = 0 }
         $repinUrl = "http://127.0.0.1:$($existing.port)/$($existing.token)/repin?path=" +
             [uri]::EscapeDataString([string]$resolved.session) +
-            "&adapter=" + [uri]::EscapeDataString([string]$resolved.adapter)
+            "&adapter=" + [uri]::EscapeDataString([string]$resolved.adapter) +
+            "&pid=" + $rpid
         $ok = Send-LoopbackGet $repinUrl
         Log "Re-pin sent (ok=$ok)"
         $geom = Compute-CompanionGeom $resolved.rect $resolved.dpi
@@ -925,7 +958,9 @@ if ($SessionPath) {
         Log "No focused chat resolved; nothing to stream. Exiting."
         exit 0
     }
-    if (-not (Set-Pin ([string]$resolved.session) ([string]$resolved.adapter))) { Fail "Could not pin resolved session." }
+    $rpid0 = 0
+    try { if ($resolved.pid) { $rpid0 = [int]$resolved.pid } } catch { $rpid0 = 0 }
+    if (-not (Set-Pin ([string]$resolved.session) ([string]$resolved.adapter) $rpid0)) { Fail "Could not pin resolved session." }
     $rect = $resolved.rect
     $dpi = if ($resolved.dpi) { [int]$resolved.dpi } else { 96 }
     if ($resolved.themeCss) { $themeCss = [string]$resolved.themeCss }

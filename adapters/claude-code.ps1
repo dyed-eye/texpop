@@ -262,6 +262,61 @@ function Resolve-ClaudeForkLeaf {
     return $current
 }
 
+# Best-effort: which claude.exe owns $file (the resolved session). Used only to
+# drive stream mode's "live" indicator (green while the chat's process runs, gray
+# once it exits). Returns 0 when it cannot be determined confidently -- callers
+# treat 0 as "unknown, assume alive" so the indicator never falsely reports a
+# live chat as closed.
+#
+# CAUTION: $candidates is the descendant tree of the whole FOREGROUND WINDOWS
+# TERMINAL WINDOW, not just the focused tab -- WT is single-process, so this spans
+# EVERY tab in that window. And $file may have been resolved to an orphan claude
+# that is not in $candidates at all (global title / segment match). So a bare
+# "one candidate -> that's the owner" shortcut can attribute a DIFFERENT tab's
+# claude.exe to $file. We therefore require a POSITIVE tie to $file:
+#   1. a candidate whose cmdline --resume'd $file's UUID (exact), else
+#   2. exactly one candidate whose cwd maps to $file's own project dir.
+# Anything ambiguous (none / several) -> 0. Residual: two chats in the SAME
+# project dir where the focused one is an orphan can still mis-pick between them,
+# but that no longer crosses projects, and the worst case is a wrong dot, not a
+# crash. Runs only in show.ps1's process ([LatexPopup.Native] lives there).
+function Resolve-ClaudeOwnerPid {
+    param([System.IO.FileInfo]$file, $candidates, [string]$projectsRoot)
+    if (-not $file -or -not $candidates) { return 0 }
+    $claude = @()
+    foreach ($c in $candidates) {
+        $name = if ($c.Name) { $c.Name.ToLower() } else { '' }
+        $cmd  = if ($c.CommandLine) { $c.CommandLine } else { '' }
+        if (($name -eq 'claude.exe') -or (($name -eq 'node.exe') -and ($cmd -match '(?i)\bclaude\b'))) {
+            $claude += $c
+        }
+    }
+    if ($claude.Count -eq 0) { return 0 }
+
+    # 1. Strongest tie: a candidate that explicitly --resume'd THIS session's UUID.
+    $uuid = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
+    foreach ($c in $claude) {
+        $cmd = if ($c.CommandLine) { $c.CommandLine } else { '' }
+        if ($cmd -match ('(?i)--resume\s+' + [regex]::Escape($uuid))) { return [int]$c.ProcessId }
+    }
+
+    # 2. Else a candidate is the owner only if its cwd maps to $file's project dir.
+    #    Require a UNIQUE match so a second same-dir chat can't be mis-picked.
+    $fileDir = Split-Path -Parent $file.FullName
+    $matched = @()
+    foreach ($c in $claude) {
+        $cwd = $null
+        try { $cwd = [LatexPopup.Native]::GetProcessCwd([int]$c.ProcessId) } catch { }
+        if (-not $cwd) { continue }
+        $pd = Resolve-ClaudeProjectDirForCwd -cwd $cwd -projectsRoot $projectsRoot
+        if ($pd -and [string]::Equals($pd, $fileDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $matched += [int]$c.ProcessId
+        }
+    }
+    if ($matched.Count -eq 1) { return $matched[0] }
+    return 0
+}
+
 function Find-ClaudeSessionByTitle {
     param([string]$targetTitle, $projectDirs)
     $norm = Normalize-ClaudeTitle $targetTitle

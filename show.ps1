@@ -788,7 +788,15 @@ function Find-FocusedSession {
             continue
         }
         if ($file) {
-            return @{ File = $file; Adapter = $adapter }
+            # Best-effort owning pid, for stream mode's live indicator. Claude
+            # only (other adapters have their own process models); candidates is
+            # the focused tab's descendant tree, so the owner is usually the lone
+            # claude.exe in it. 0 = unknown -> stream treats as "assume alive".
+            $ownerPid = 0
+            if ($adapter.Name -eq 'claude-code') {
+                try { $ownerPid = Resolve-ClaudeOwnerPid -file $file -candidates $candidates -projectsRoot $ProjectsRoot } catch { Log "Owner-pid resolve threw: $_" }
+            }
+            return @{ File = $file; Adapter = $adapter; OwnerPid = $ownerPid }
         }
         Log "Adapter '$($adapter.Name)' returned no session file"
     }
@@ -829,7 +837,10 @@ function Find-FocusedSession {
                 Log "Title recovery threw: $_"
             }
             if ($recovered) {
-                return @{ File = $recovered; Adapter = $claudeAdapter }
+                # Recovery resolves via global enumeration / title, not the
+                # descendant candidate set, so the owning pid isn't reliably
+                # known here -- 0 lets stream mode assume the chat is alive.
+                return @{ File = $recovered; Adapter = $claudeAdapter; OwnerPid = 0 }
             }
             Log "Title recovery: no title match"
         }
@@ -848,9 +859,11 @@ $script:adapterAborted = $false
 $pick    = Find-FocusedSession
 $session = $null
 $pickedAdapter = $null
+$ownerPid = 0
 if ($pick) {
     $session = $pick.File
     $pickedAdapter = $pick.Adapter
+    if ($pick.OwnerPid) { $ownerPid = [int]$pick.OwnerPid }
 }
 
 if (-not $session -and -not $script:adapterAborted) {
@@ -913,6 +926,7 @@ if ($ResolveOnly) {
         rect    = $rectObj
         dpi     = $dpiVal
         themeCss = $themeCssOut
+        pid     = $ownerPid
     }
     Flush-Log
     [Console]::Out.WriteLine((ConvertTo-Json $out -Compress -Depth 4))
