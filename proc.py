@@ -86,6 +86,8 @@ def cli_name(info: ProcessInfo) -> str | None:
     cmd = info.cmdline
     if name == "claude" or _word("claude", cmd):
         return "claude"
+    if name in ("agy", "antigravity", "antigravity-cli") or _word("agy", cmd):
+        return "agy"
     if name == "codex" or _word("codex", cmd):
         return "codex"
     return None

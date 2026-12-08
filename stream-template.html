@@ -196,6 +196,17 @@
   #status.down::before  { background: var(--callout-danger); box-shadow: none; }
   /* Owning chat process has exited (chat closed): the "live" dot goes dark. */
   #status.dead::before  { background: var(--muted); box-shadow: none; }
+  /* Agent is mid-turn (e.g. agy running tools before emitting final prose):
+     keep the previous answer visible and pulse the status dot. */
+  #status.busy::before  {
+    background: var(--accent);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 75%, transparent);
+    animation: texpop-pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes texpop-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50%      { opacity: 0.35; transform: scale(0.8); }
+  }
   ::-webkit-scrollbar { width: 9px; height: 9px; }
   ::-webkit-scrollbar-track { background: var(--bg); }
   ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
@@ -615,6 +626,7 @@
     let latestSegments = [];   // newest exchange's answer segments
     let shownKey = null;       // dedupe identical re-renders
     let ownerLive = true;      // pinned chat's process still running (green dot) vs closed (gray)
+    let ownerBusy = false;     // true while agent has an in-flight turn with no prose yet
 
     function setStatus(text, cls) {
       status.textContent = text;
@@ -702,9 +714,11 @@
       const key = "L:" + latestPrompt + " " + segKey(latestSegments);
       if (key !== shownKey) { renderExchange(latestPrompt, latestSegments); shownKey = key; }
       const pos = count > 0 ? (count + " / " + count + " · ") : "";
-      // Green "live" while the chat's process runs; gray "closed" once it exits.
-      if (ownerLive) { setStatus(pos + "live · ← history", ""); }
-      else { setStatus(pos + "closed · ← history", "dead"); }
+      // Green "live" while the chat's process runs; pulsing "working…" while a
+      // new turn is in flight; gray "closed" once the process exits.
+      if (!ownerLive) { setStatus(pos + "closed · ← history", "dead"); }
+      else if (ownerBusy) { setStatus(pos + "working… · ← history", "busy"); }
+      else { setStatus(pos + "live · ← history", ""); }
     }
 
     function showMessage(i) {
@@ -759,6 +773,7 @@
         latestSegments = Array.isArray(data.segments) ? data.segments : (data.segments ? [data.segments] : []);
         // live defaults to true when the field is absent (older server / unknown owner).
         ownerLive = (data.live !== false);
+        ownerBusy = (data.busy === true);
         if (following) { viewIndex = count - 1; showLatest(); }
         settleFontsOnce();
       }).catch(function () {

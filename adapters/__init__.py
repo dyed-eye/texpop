@@ -30,7 +30,8 @@ class ChatSourceAdapter(ABC):
 
 
 def load_adapters() -> list[ChatSourceAdapter]:
+    from .agy import AgyAdapter
     from .claude_code import ClaudeCodeAdapter
     from .codex import CodexAdapter
 
-    return [ClaudeCodeAdapter(), CodexAdapter()]
+    return [ClaudeCodeAdapter(), AgyAdapter(), CodexAdapter()]

@@ -403,6 +403,7 @@ $script:cacheLeafPath     = $null
 $script:cacheMtime        = $null
 $script:cacheExchanges    = @()     # [{prompt; answer; segments}] -- one page each
 $script:cacheCount        = 0
+$script:cacheBusy         = $false  # true while an agy turn is in flight (prompt sent, no reply yet)
 # Owning claude.exe pid for the pinned chat (from show.ps1 detection). Drives the
 # "live" indicator: green while this process runs, gray once it exits. 0 = unknown
 # (detection could not attribute a pid) -> treated as alive so we never
@@ -428,6 +429,7 @@ function Set-Pin {
     $script:cacheMtime        = $null
     $script:cacheExchanges    = @()
     $script:cacheCount        = 0
+    $script:cacheBusy         = $false
     $script:pinnedOwnerPid    = $ownerPid
     Log "Pinned: $($fi.FullName) (adapter=$($ad.Name)) ownerPid=$ownerPid"
     return $true
@@ -447,7 +449,7 @@ function Test-OwnerAlive {
     if ($null -eq $p) { return $false }
     $n = ''
     try { $n = $p.ProcessName.ToLower() } catch { }
-    return ($n -eq 'claude' -or $n -eq 'node')
+    return ($n -eq 'claude' -or $n -eq 'node' -or $n -eq 'agy' -or $n -eq 'antigravity' -or $n -eq 'antigravity-cli')
 }
 
 # Parse the tail of a claude jsonl into an ORDERED list of conversation
@@ -619,6 +621,8 @@ function Get-CurrentState {
     $msgs = @()
     if ($script:pinnedAdapterName -eq 'claude-code') {
         try { $msgs = @(Get-ClaudeMessages -file $leaf) } catch { Log "messages parse threw: $_"; $msgs = @() }
+    } elseif ($script:pinnedAdapterName -eq 'agy') {
+        try { $msgs = @(Get-AgyMessages -file $leaf) } catch { Log "messages parse threw (agy): $_"; $msgs = @() }
     }
     if (-not $msgs -or $msgs.Count -eq 0) {
         # Non-claude adapter, or parse failure: fall back to the proven last-turn
@@ -675,10 +679,26 @@ function Get-CurrentState {
     }
     foreach ($e in $exArr) { $e.segments = @($e.segments.ToArray()) }
 
+    # agy runs its entire tool loop before emitting final prose, so an in-flight
+    # USER_INPUT would otherwise blank the panel on an empty page for minutes.
+    # Mark busy and hold back the trailing unanswered exchange when a previous
+    # answer exists so the reader can keep reading until the new reply lands.
+    $busy = $false
+    if ($script:pinnedAdapterName -eq 'agy' -and $exArr.Count -gt 0) {
+        $lastEx = $exArr[$exArr.Count - 1]
+        if ($lastEx.segments.Count -eq 0) {
+            $busy = $true
+            if ($exArr.Count -gt 1) {
+                $exArr = @($exArr[0..($exArr.Count - 2)])
+            }
+        }
+    }
+
     $script:cacheLeafPath  = $leaf.FullName
     $script:cacheMtime     = $mtime
     $script:cacheExchanges = $exArr
     $script:cacheCount     = $script:cacheExchanges.Count
+    $script:cacheBusy      = $busy
 }
 
 # ---------- HTTP serving ----------
@@ -879,7 +899,7 @@ function Handle-Request {
         # `live` reflects whether the pinned chat's owning process is still running
         # (green dot) or has exited / the chat was closed (gray dot).
         $live = Test-OwnerAlive $script:pinnedOwnerPid
-        $payload = ConvertTo-Json @{ count = $cnt; prompt = $p; answer = $a; segments = $segs; live = [bool]$live } -Compress -Depth 6
+        $payload = ConvertTo-Json @{ count = $cnt; prompt = $p; answer = $a; segments = $segs; live = [bool]$live; busy = [bool]$script:cacheBusy } -Compress -Depth 6
         Write-Http $ns 200 'application/json; charset=utf-8' (Bytes $payload); return
     }
     if ($sub -eq '/msg') {
@@ -936,7 +956,7 @@ if ((-not $SessionPath) -and (Test-ServerAlive $existing)) {
 # their helper functions persist for the GetLastAssistantTurn scriptblock when
 # it runs in the serve loop.
 $adapterDir = Join-Path $scriptDir 'adapters'
-foreach ($adapterFile in @('claude-code.ps1', 'codex.ps1')) {
+foreach ($adapterFile in @('claude-code.ps1', 'agy.ps1', 'codex.ps1')) {
     $af = Join-Path $adapterDir $adapterFile
     if (-not (Test-Path -LiteralPath $af -PathType Leaf)) { continue }
     try { . $af; Log "Loaded adapter: $adapterFile" } catch { Log "Adapter load failed ($adapterFile): $_" }

@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from adapters import claude_code
+from adapters.agy import AgyAdapter
 from adapters.claude_code import last_assistant_turn, project_dir_for_cwd
 from adapters.codex import CodexAdapter
 from focus import FocusedWindow
@@ -35,6 +36,19 @@ class LinuxAdapterTests(unittest.TestCase):
         self.addCleanup(path.unlink)
 
         self.assertEqual(CodexAdapter().get_last_assistant_turn(path), "second")
+
+    def test_agy_adapter_reads_last_planner_response_and_skips_trailing_user(self) -> None:
+        path = _jsonl(
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nq1\n</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "thinking": "tool call only", "tool_calls": [{"name": "read_file"}]},
+            {"step_index": 2, "type": "GENERIC", "content": "tool output"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "part one"},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "part two"},
+            {"step_index": 5, "type": "USER_INPUT", "content": "<USER_REQUEST>\nq2 in flight\n</USER_REQUEST>"},
+        )
+        self.addCleanup(path.unlink)
+
+        self.assertEqual(AgyAdapter().get_last_assistant_turn(path), "part one\n\npart two")
 
     def test_claude_adapter_joins_last_request_id(self) -> None:
         path = _jsonl(

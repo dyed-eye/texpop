@@ -584,7 +584,7 @@ $adapterDir = Join-Path $scriptDir 'adapters'
 # Explicit allowlist: an attacker (or a confused git pull) dropping a new .ps1
 # into adapters/ should NOT get auto-executed in this script's scope. To add a
 # new adapter, edit this list and ship the file.
-$adapterAllowlist = @('claude-code.ps1', 'codex.ps1')
+$adapterAllowlist = @('claude-code.ps1', 'agy.ps1', 'codex.ps1')
 if (Test-Path $adapterDir) {
     foreach ($name in $adapterAllowlist) {
         $afPath = Join-Path $adapterDir $name
@@ -764,6 +764,32 @@ function Find-FocusedSession {
         # OTHER tabs' processes while the focused claude.exe is an orphan.
     }
 
+    # ---------- Pass 1: confident focused-tab claim (beats coarse Match) ----------
+    # When ONE Windows Terminal window mixes agent types (e.g. a Claude tab AND
+    # an agy tab), the coarse Match dispatch below can let claude-code match first
+    # even when the focused tab belongs to another adapter. An adapter may expose
+    # ClaimsFocusedTab to assert it owns the selected tab; a confident claim wins
+    # regardless of adapter order.
+    foreach ($adapter in $script:Adapters) {
+        if (-not $adapter.ClaimsFocusedTab) { continue }
+        $claims = $false
+        try { $claims = & $adapter.ClaimsFocusedTab $candidates $fgTitle $wtTabName $wtOtherTabs }
+        catch { Log "Adapter '$($adapter.Name)' ClaimsFocusedTab threw: $_" }
+        if (-not $claims) { continue }
+        Log "Adapter claims focused tab: $($adapter.Name)"
+        $claimedFile = $null
+        try { $claimedFile = & $adapter.FindFocusedSession $candidates $fgTitle $wtTabName $wtOtherTabs }
+        catch { Log "Adapter '$($adapter.Name)' FindFocusedSession (claim) threw: $_" }
+        if ($claimedFile) {
+            $ownerPid = 0
+            if ($adapter.Name -eq 'agy') {
+                try { $ownerPid = Resolve-AgyOwnerPid -file $claimedFile -candidates $candidates } catch { Log "Owner-pid resolve (agy) threw: $_" }
+            }
+            return @{ File = $claimedFile; Adapter = $adapter; OwnerPid = $ownerPid }
+        }
+        Log "Adapter '$($adapter.Name)' claimed focused tab but returned no session; continuing"
+    }
+
     # ---------- Dispatch to adapters; first match wins ----------
     $claudeDispatched = $false
     foreach ($adapter in $script:Adapters) {
@@ -795,6 +821,8 @@ function Find-FocusedSession {
             $ownerPid = 0
             if ($adapter.Name -eq 'claude-code') {
                 try { $ownerPid = Resolve-ClaudeOwnerPid -file $file -candidates $candidates -projectsRoot $ProjectsRoot } catch { Log "Owner-pid resolve threw: $_" }
+            } elseif ($adapter.Name -eq 'agy') {
+                try { $ownerPid = Resolve-AgyOwnerPid -file $file -candidates $candidates } catch { Log "Owner-pid resolve (agy) threw: $_" }
             }
             return @{ File = $file; Adapter = $adapter; OwnerPid = $ownerPid }
         }
