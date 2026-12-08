@@ -84,8 +84,11 @@ function Normalize-AgyPath {
 function Normalize-AgyTitle {
     param([string]$t)
     if (-not $t) { return '' }
-    # Strip leading spinner/status glyphs and whitespace, collapse spaces.
+    # Strip leading spinner/status glyphs (e.g. Braille/emoji/symbols) and
+    # optional "<state> <middot> " prefix, plus trailing ellipsis from 40-char truncation.
     $s = ($t -replace '^[\s\W]+', '').Trim()
+    $s = ($s -replace '(?i)^(working|running|input|done|error)\s*[\u00B7|\-]\s*', '').Trim()
+    $s = ($s -replace '[\u2026]+$', '').Trim()
     $s = ($s -replace '\s+', ' ').ToLower()
     return $s
 }
@@ -459,7 +462,7 @@ $agyFindFocused = {
     $leafTitles = @()
     foreach ($t in @($wtTabName, $foregroundTitle)) {
         if ($t) {
-            $b = ($t -replace '\s*\(\d+\)\s*$', '').Trim().ToLower()
+            $b = Normalize-AgyTitle ($t -replace '\s*\(\d+\)\s*$', '')
             if ($b) { $leafTitles += $b }
         }
     }

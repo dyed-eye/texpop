@@ -1,6 +1,6 @@
 # texpop
 
-*Hotkey LaTeX popup for Claude Code (and Codex, experimentally) — overlays your terminal, picks the focused chat, renders Markdown + KaTeX.*
+*Hotkey LaTeX popup for Claude Code, Antigravity CLI (`agy`), and Codex (experimentally) — overlays your terminal, picks the focused chat, renders Markdown + KaTeX.*
 
 ![demo](assets/screenshots/demo.gif)
 
@@ -215,8 +215,10 @@ the orchestrator: focus resolver, terminal IPC, process walk, adapter, renderer.
 | Adapter | File | Status |
 |---|---|---|
 | Claude Code | `adapters/claude-code.ps1` | Stable, primary target. Reads `~/.claude/projects/<encoded>/*.jsonl`, joins assistant text by `requestId`, matches `aiTitle` against window/tab titles. |
+| Antigravity CLI (`agy`) | `adapters/agy.ps1` | Stable. Reads `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`, matches tab titles against `conversation_summaries.db`, PEB CWD against `workspace_uris`, and checks `presence/*.lock`. Supports one-shot popup and stream mode (with pulsing `working...` state while a turn is in flight). |
 | Codex CLI | `adapters/codex.ps1` | Experimental. Best-effort transcript discovery; format may shift between Codex CLI versions. PRs welcome — verify against your installed Codex version and submit fixes. |
 | Claude Code Linux | `adapters/claude_code.py` | Reads focused file handles or maps process CWD to `~/.claude/projects/<encoded>/*.jsonl`, then joins assistant text by `requestId`. |
+| Antigravity CLI Linux | `adapters/agy.py` | Matches process CWD against `conversation_summaries.db` `workspace_uris` and parses `transcript_full.jsonl`. |
 | Codex CLI Linux | `adapters/codex.py` | Reads focused rollout file handles when available, otherwise newest rollout under `~/.codex/sessions`. |
 
 Adding a new Windows adapter is a single PowerShell file that exposes `Name`, `Description`, `Match`, `FindFocusedSession`, `GetLastAssistantTurn` and appends itself to `$script:Adapters`. Use `adapters/claude-code.ps1` as the template.

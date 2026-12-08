@@ -817,17 +817,26 @@ function Handle-Repin {
     $newPid = 0
     try { if ($q['pid']) { $newPid = [int]$q['pid'] } } catch { $newPid = 0 }
     if ($newPath -and (Test-Path -LiteralPath $newPath -PathType Leaf)) {
-        # Constrain the re-pin target to the projects root. Without this, a
-        # token-bearing local process could re-point the server at an arbitrary
-        # transcript-shaped file and read it back via /latest.
+        # Constrain the re-pin target to the declared adapter's transcript root.
+        # Without this, a token-bearing local process could re-point the server
+        # at an arbitrary transcript-shaped file and read it back via /latest.
+        $allowedRoot = $null
+        switch ($newAdapter) {
+            'claude-code' { $allowedRoot = $ProjectsRoot }
+            'agy'         { if (Get-Command Get-AgyHome -ErrorAction SilentlyContinue) { $allowedRoot = Join-Path (Get-AgyHome) 'brain' } }
+            'codex'       { if (Get-Command Get-CodexSessionsRoot -ErrorAction SilentlyContinue) { $allowedRoot = Get-CodexSessionsRoot } }
+            'kiro'        { if (Get-Command Get-KiroSessionsRoot -ErrorAction SilentlyContinue) { $allowedRoot = Get-KiroSessionsRoot } }
+        }
         $inScope = $false
-        try {
-            $projR = [System.IO.Path]::GetFullPath($ProjectsRoot).TrimEnd('\', '/') + '\'
-            $npR   = [System.IO.Path]::GetFullPath($newPath)
-            if ($npR.StartsWith($projR, [System.StringComparison]::OrdinalIgnoreCase)) { $inScope = $true }
-        } catch { }
+        if ($allowedRoot) {
+            try {
+                $rootR = [System.IO.Path]::GetFullPath($allowedRoot).TrimEnd('\', '/') + '\'
+                $npR   = [System.IO.Path]::GetFullPath($newPath)
+                if ($npR.StartsWith($rootR, [System.StringComparison]::OrdinalIgnoreCase)) { $inScope = $true }
+            } catch { }
+        }
         if (-not $inScope) {
-            Log "Repin refused (outside projects root): $newPath"
+            Log "Repin refused (outside allowed root for adapter='$newAdapter'): $newPath"
             Write-Http $ns 403 'text/plain; charset=utf-8' (Bytes 'forbidden') 'Forbidden'
             return
         }
